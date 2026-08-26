@@ -1,21 +1,10 @@
-# Copyright 2025-2026 Dimensional Inc.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 import concurrent.futures
+import hmac
+import ipaddress
 import json
 import os
 import time
@@ -33,6 +22,7 @@ from dimos.agents.annotation import skill
 from dimos.agents.capabilities import CapabilityRegistry
 from dimos.agents.mcp import tool_stream
 from dimos.core.core import rpc
+from dimos.core.global_config import global_config
 from dimos.core.module import Module
 from dimos.core.rpc_client import RpcCall, RPCClient
 from dimos.core.transport_factory import make_transport
@@ -46,19 +36,44 @@ logger = setup_logger()
 
 _SSE_KEEPALIVE_INTERVAL = 20.0  # seconds
 
-# How long a `tools/call` waits for a capability held by a short, self-completing
-# (instant) skill before refusing. Well under the MCP client's 120s HTTP timeout.
-# Background holders run until stopped, so they are never waited on (see
-# `_can_wait` in `_handle_tools_call`).
 DEFAULT_CAP_ACQUIRE_TIMEOUT = 30.0  # seconds
 
 app = FastAPI()
+# CORS 只管浏览器，curl/CLI 不受影响
+# 需要 web UI 时在 DIMOS_MCP_ALLOWED_ORIGINS 里显式配 origin。
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=global_config.mcp_allowed_origins,
     allow_methods=["POST", "GET"],
-    allow_headers=["*"],
+    allow_headers=["authorization", "content-type"],
 )
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@app.middleware("http")
+async def _mcp_auth_middleware(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    if request.url.path != "/mcp":
+        return await call_next(request)
+    client_host = request.client.host if request.client else ""
+    if _is_loopback(client_host):
+        return await call_next(request)
+    expected = global_config.mcp_auth_token
+    got = request.headers.get("authorization", "").removeprefix("Bearer ")
+    if not expected or not hmac.compare_digest(got, expected):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return await call_next(request)
+
+
 app.state.skills = []
 app.state.skills_by_name = {}
 app.state.rpc_calls = {}
@@ -112,12 +127,19 @@ def _handle_tools_list(req_id: Any, skills: list[SkillInfo]) -> dict[str, Any]:
 
 
 async def _handle_tools_call(
-    req_id: Any, params: dict[str, Any], rpc_calls: dict[str, Any]
+    req_id: Any, params: dict[str, Any], rpc_calls: dict[str, Any], client_host: str = ""
 ) -> dict[str, Any]:
     name = params.get("name", "")
     args: dict[str, Any] = params.get("arguments") or {}
     meta = params.get("_meta") or {}
     progress_token = meta.get("progressToken")
+
+    # TODO(L2): remove once RiskLevel.EXTERNAL lands —— agent_send 只许loop调用，
+    if name == "agent_send" and not _is_loopback(client_host):
+        logger.warning("MCP agent_send refused (non-loopback caller)", client_host=client_host)
+        return _jsonrpc_result_text(
+            req_id, "Tool 'agent_send' is restricted to loopback callers"
+        )
 
     rpc_call = rpc_calls.get(name)
     if rpc_call is None:
@@ -129,20 +151,13 @@ async def _handle_tools_call(
     lifecycle = skill_info.lifecycle if skill_info is not None else "instant"
     cap_registry: CapabilityRegistry = app.state.cap_registry
 
-    # A per-invocation token scopes the capability hold, so a stale invocation's
-    # teardown can't release a hold that a newer same-tool invocation took over.
     acquire_token = uuid.uuid4().hex
     if uses:
 
         def _can_wait(holder: str) -> bool:
-            # Wait only on instant holders; they release when they return.
-            # Background holders run until explicitly stopped, so refuse instead
-            # of blocking until the timeout.
             info = app.state.skills_by_name.get(holder)
             return (info.lifecycle if info is not None else "instant") != "background"
 
-        # Run the (possibly blocking) acquire off the event loop so waiting for a
-        # busy capability doesn't stall the server.
         conflict = await asyncio.get_event_loop().run_in_executor(
             None,
             lambda: cap_registry.acquire(
@@ -178,9 +193,7 @@ async def _handle_tools_call(
     logger.info("MCP tool call", tool=name, args=args, progress_token=progress_token)
     t0 = time.monotonic()
 
-    # _mcp_context is a reserved kwarg consumed by the `@skill` wrapper; it never
-    # reaches the user-visible skill signature. The acquire token rides along so
-    # a background skill's ToolStream can stamp it on its stop frame for release.
+    # _mcp_context is a reserved kwarg consumed by the `@skill` wrapper;
     call_kwargs = dict(args)
     mcp_context: dict[str, Any] = {}
     if progress_token is not None:
@@ -190,9 +203,6 @@ async def _handle_tools_call(
     if mcp_context:
         call_kwargs["_mcp_context"] = mcp_context
 
-    # Track whether we still hold the caps so we can release on failure even
-    # for background skills. On success the background skill keeps them until
-    # its tool-stream closes.
     caps_held = bool(uses)
     try:
         try:
@@ -225,6 +235,7 @@ async def handle_request(
     request: dict[str, Any],
     skills: list[SkillInfo],
     rpc_calls: dict[str, Any],
+    client_host: str = "",
 ) -> dict[str, Any] | None:
     """Handle a single MCP JSON-RPC request.
 
@@ -244,13 +255,18 @@ async def handle_request(
     if method == "tools/list":
         return _handle_tools_list(req_id, skills)
     if method == "tools/call":
-        return await _handle_tools_call(req_id, params, rpc_calls)
+        return await _handle_tools_call(req_id, params, rpc_calls, client_host)
     return _jsonrpc_error(req_id, -32601, f"Unknown: {method}")
+
+
+_MAX_BODY_BYTES = 1 * 1024 * 1024  # L0 加固：/mcp 请求体 1MB 上限
 
 
 @app.post("/mcp")
 async def mcp_endpoint(request: Request) -> Response:
     raw = await request.body()
+    if len(raw) > _MAX_BODY_BYTES:
+        return JSONResponse({"error": "payload too large"}, status_code=413)
     try:
         body = json.loads(raw)
     except Exception:
@@ -260,7 +276,10 @@ async def mcp_endpoint(request: Request) -> Response:
             status_code=400,
         )
 
-    result = await handle_request(body, request.app.state.skills, request.app.state.rpc_calls)
+    client_host = request.client.host if request.client else ""
+    result = await handle_request(
+        body, request.app.state.skills, request.app.state.rpc_calls, client_host
+    )
 
     if result is None:
         return Response(status_code=204)
@@ -310,15 +329,12 @@ async def mcp_sse_endpoint() -> StreamingResponse:
     of any particular ``tools/call`` request.
     """
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-    # Remember the loop so the LCM subscriber (running on an LCM thread)
-    # can schedule queue.put via run_coroutine_threadsafe.
+
     app.state.event_loop = asyncio.get_running_loop()
     app.state.sse_queues.append(queue)
 
     async def event_generator() -> AsyncGenerator[str, None]:
         try:
-            # Initial comment flushes the response headers and unblocks
-            # any synchronous client that's waiting on iter_lines().
             yield ": connected\n\n"
             while True:
                 try:
@@ -433,10 +449,14 @@ class McpServer(Module):
             transport.stop()
 
     def _start_server(self, port: int | None = None) -> None:
-        from dimos.core.global_config import global_config
-
         _port = port if port is not None else global_config.mcp_port
         _host = global_config.listen_host
+        # L0 加固 fail-closed：绑到非回环地址且没配 token 的组合，启动时直接 fail
+        if not _is_loopback(_host) and not global_config.mcp_auth_token:
+            raise RuntimeError(
+                f"MCP server refuses to start: listen_host={_host!r} is non-loopback "
+                "but mcp_auth_token is not set (set DIMOS_MCP_AUTH_TOKEN or bind to 127.0.0.1)"
+            )
         config = uvicorn.Config(app, host=_host, port=_port, log_level="warning", access_log=False)
         server = uvicorn.Server(config)
         self._uvicorn_server = server
