@@ -15,10 +15,10 @@
 import os
 import platform
 import re
-from typing import Literal, TypeAlias
+from typing import Annotated, Literal, TypeAlias
 
-from pydantic import AliasChoices, Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import AliasChoices, Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from dimos.constants import DEFAULT_BUILD_NATIVE
 from dimos.models.vl.types import VlModelName
@@ -104,6 +104,16 @@ class GlobalConfig(BaseSettings):
     robot_rotation_diameter: float = 0.6
     nerf_speed: float = 1.0
     mcp_port: int = 9990
+    # L0 MCP 加固：非回环监听必须配 token（fail-closed），None = 仅 localhost 可访问
+    mcp_auth_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("DIMOS_MCP_AUTH_TOKEN", "mcp_auth_token"),
+    )
+    # L0 MCP 加固：CORS 白名单（env 逗号分隔），默认空 = 浏览器跨域全拒
+    mcp_allowed_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("DIMOS_MCP_ALLOWED_ORIGINS", "mcp_allowed_origins"),
+    )
     # `DIMOS_TRANSPORT` (or `.env`) is the single switch read by every process
     # (dimos, humancli, agentspy, dtop). The `transport` alias keeps the bare
     # env name and the `--transport` CLI flag (which sets the field by name) working.
@@ -137,6 +147,14 @@ class GlobalConfig(BaseSettings):
             if key not in type(self).model_fields:
                 raise AttributeError(f"GlobalConfig has no field '{key}'")
             setattr(self, key, value)
+
+    @field_validator("mcp_allowed_origins", mode="before")
+    @classmethod
+    def _split_mcp_allowed_origins(cls, v: object) -> object:
+        # env 里是逗号分隔字符串，直接传入则保持原样
+        if isinstance(v, str):
+            return [o.strip() for o in v.split(",") if o.strip()]
+        return v
 
     @property
     def unitree_connection_type(self) -> str:

@@ -1,17 +1,3 @@
-# Copyright 2025-2026 Dimensional Inc.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 from collections.abc import Callable
 from queue import Empty, Queue
 from threading import Event, RLock, Thread
@@ -30,10 +16,12 @@ from reactivex.disposable import Disposable
 import requests
 
 from dimos.agents.mcp import tool_stream
+from dimos.agents.mcp.mcp_server import _is_loopback
 from dimos.agents.system_prompt import SYSTEM_PROMPT
 from dimos.agents.utils import pretty_print_langchain_message
 from dimos.constants import DEFAULT_THREAD_JOIN_TIMEOUT
 from dimos.core.core import rpc
+from dimos.core.global_config import global_config
 from dimos.core.module import Module, ModuleConfig
 from dimos.core.rpc_client import RPCClient
 from dimos.core.stream import In, Out
@@ -101,6 +89,16 @@ class McpClient(Module):
     def __reduce__(self) -> Any:
         return (self.__class__, (), {})
 
+    def _mcp_headers(self) -> dict[str, str]:
+        # L0 加固：server 绑非回环地址时要求 Bearer token；同一份 GlobalConfig，
+        # client/server 不用各配一遍。回环地址免 token
+        from urllib.parse import urlparse
+
+        hostname = urlparse(self.config.mcp_server_url).hostname or ""
+        if global_config.mcp_auth_token and not _is_loopback(hostname):
+            return {"authorization": f"Bearer {global_config.mcp_auth_token}"}
+        return {}
+
     def _mcp_request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {
             "jsonrpc": "2.0",
@@ -110,7 +108,9 @@ class McpClient(Module):
         if params is not None:
             body["params"] = params
 
-        resp = self._http_client.post(self.config.mcp_server_url, json=body, timeout=120.0)
+        resp = self._http_client.post(
+            self.config.mcp_server_url, json=body, headers=self._mcp_headers(), timeout=120.0
+        )
         resp.raise_for_status()
         data = resp.json()
 
@@ -190,9 +190,6 @@ class McpClient(Module):
             parts = [c.get("text", "") for c in content if c.get("type") == "text"]
             text = "\n".join(parts)
 
-            # Images need to be added to the history separately because they
-            # cannot be included in the tool response for OpenAI models and
-            # probably others.
             for item in content:
                 if item.get("type") != "text":
                     uuid_ = str(uuid.uuid4())
@@ -217,11 +214,6 @@ class McpClient(Module):
 
         self.register_disposable(Disposable(self.human_input.subscribe(_on_human_input)))
 
-        # Subscribe directly over LCM rather than through the server's GET
-        # /mcp SSE channel.  HTTP would add a startup race: the first few
-        # updates of a short-lived stream can fire before the SSE connection
-        # is established.  External clients like Claude Code still use GET
-        # /mcp, which the server fans out to from the same LCM topic.
         self._tool_stream_cleanup = tool_stream.subscribe(self._on_tool_stream_message)
 
     @rpc
@@ -246,8 +238,6 @@ class McpClient(Module):
 
     @rpc
     def stop(self) -> None:
-        # Unsubscribe first so no new tool-stream messages can arrive while
-        # the worker thread is draining and joining.
         if self._tool_stream_cleanup is not None:
             self._tool_stream_cleanup()
             self._tool_stream_cleanup = None
@@ -265,20 +255,6 @@ class McpClient(Module):
     def dispatch_continuation(
         self, continuation: dict[str, Any], continuation_context: dict[str, Any]
     ) -> None:
-        """Execute a tool continuation with detection data, bypassing the LLM.
-
-        Called by trigger tools (e.g. look_out_for) to immediately invoke a
-        follow-up tool when a detection fires, without waiting for the LLM to
-        reason about the next action.
-
-        Args:
-            continuation: ``{"tool": "<name>", "args": {…}}`` — the tool to
-                call and its arguments.  Argument values that are strings
-                starting with ``$`` are treated as template variables and
-                resolved against *continuation_context* (e.g. ``"$bbox"``).
-            continuation_context: runtime detection data, e.g.
-                ``{"bbox": [x1, y1, x2, y2], "label": "person"}``.
-        """
         tool_name = continuation.get("tool")
         if not tool_name:
             self._message_queue.put(
